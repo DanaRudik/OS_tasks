@@ -43,11 +43,11 @@ static void *handle_client(void *argument)
 
     size_t used = 0;
 
-    const char *method;
-    const char *target;
-    size_t method_length;
-    size_t target_length;
-    int minor_version;
+    const char *method = NULL;
+    const char *target = NULL;
+    size_t method_length = 0;
+    size_t target_length = 0;
+    int minor_version = 0;
 
     struct phr_header headers[100];
 
