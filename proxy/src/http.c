@@ -7,6 +7,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define RESPONSE_BUFFER_SIZE 32768
+
 #define OUTGOING_REQUEST_SIZE 16384
 #define HTTP_BAD_GATEWAY 502
 #define HTTP_BAD_GATEWAY_REASON "Bad Gateway"
@@ -102,18 +104,70 @@ void forward_get(
 
     free(request);
 
-    char buffer[16384];
+    char *buffer = malloc(RESPONSE_BUFFER_SIZE);
+
+    if (buffer == NULL) {
+        perror("malloc");
+        send_http_error(
+            client_fd,
+            HTTP_BAD_GATEWAY,
+            HTTP_BAD_GATEWAY_REASON
+        );
+        close(remote_fd);
+        return;
+    }
+
+    size_t buffer_length = 0;
+    size_t header_length = 0;
+    size_t content_length = 0;
+    size_t body_received = 0;
+
+    int has_content_length = 0;
     int response_started = 0;
 
     for (;;) {
-        ssize_t received = recv(remote_fd, buffer, sizeof(buffer), 0);
+        if (response_started
+            && has_content_length
+            && body_received == content_length) {
+            break;
+        }
+
+        if (buffer_length == RESPONSE_BUFFER_SIZE) {
+            fprintf(stderr, "Response headers are too large\n");
+
+            send_http_error(
+                client_fd,
+                HTTP_BAD_GATEWAY,
+                HTTP_BAD_GATEWAY_REASON
+            );
+
+            break;
+        }
+
+        size_t available = RESPONSE_BUFFER_SIZE - buffer_length;
+
+        if (response_started && has_content_length) {
+            size_t remaining = content_length - body_received;
+
+            if (available > remaining) {
+                available = remaining;
+            }
+        }
+
+        ssize_t received = recv(
+            remote_fd,
+            buffer + buffer_length,
+            available,
+            0
+        );
 
         if (received == -1) {
             if (errno == EINTR) {
                 continue;
             }
 
-            int timed_out = errno == EAGAIN || errno == EWOULDBLOCK;
+            int timed_out =
+                errno == EAGAIN || errno == EWOULDBLOCK;
 
             if (timed_out) {
                 fprintf(stderr, "Destination read timeout\n");
@@ -123,9 +177,17 @@ void forward_get(
 
             if (!response_started) {
                 if (timed_out) {
-                    send_http_error(client_fd, 504, "Gateway Timeout");
+                    send_http_error(
+                        client_fd,
+                        504,
+                        "Gateway Timeout"
+                    );
                 } else {
-                    send_http_error(client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON);
+                    send_http_error(
+                        client_fd,
+                        HTTP_BAD_GATEWAY,
+                        HTTP_BAD_GATEWAY_REASON
+                    );
                 }
             }
 
@@ -134,17 +196,84 @@ void forward_get(
 
         if (received == 0) {
             if (!response_started) {
-                send_http_error(client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON);
+                send_http_error(
+                    client_fd,
+                    HTTP_BAD_GATEWAY,
+                    HTTP_BAD_GATEWAY_REASON
+                );
+            } else if (has_content_length
+                       && body_received < content_length) {
+                fprintf(
+                    stderr,
+                    "Incomplete response body: %zu of %zu bytes\n",
+                    body_received,
+                    content_length
+                );
             }
+
             break;
         }
 
-        response_started = 1;
+        buffer_length += (size_t)received;
 
-        if (send_all(client_fd, buffer, (size_t)received) == -1) {
-            break;
+        if (!response_started) {
+            int result = parse_response_length(
+                buffer,
+                buffer_length,
+                &header_length,
+                &content_length,
+                &has_content_length
+            );
+
+            if (result == -2) {
+                continue;
+            }
+
+            if (result == -1) {
+                send_http_error(
+                    client_fd,
+                    HTTP_BAD_GATEWAY,
+                    HTTP_BAD_GATEWAY_REASON
+                );
+
+                break;
+            }
+
+            size_t body_length = buffer_length - header_length;
+
+            if (has_content_length
+                && body_length > content_length) {
+                body_length = content_length;
+            }
+
+            response_started = 1;
+
+            if (send_all(
+                    client_fd,
+                    buffer,
+                    header_length + body_length
+                ) == -1) {
+                break;
+            }
+
+            body_received = body_length;
+        } else {
+            if (send_all(
+                    client_fd,
+                    buffer,
+                    buffer_length
+                ) == -1) {
+                break;
+            }
+
+            if (has_content_length) {
+                body_received += buffer_length;
+            }
         }
+
+        buffer_length = 0;
     }
 
+    free(buffer);
     close(remote_fd);
 }

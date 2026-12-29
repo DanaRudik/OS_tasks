@@ -17,4 +17,12 @@ int parse_destination(
     struct destination *destination
 );
 
+int parse_response_length(
+    const char *buffer,
+    size_t buffer_length,
+    size_t *header_length,
+    size_t *content_length,
+    int *has_content_length
+);
+
 #endif

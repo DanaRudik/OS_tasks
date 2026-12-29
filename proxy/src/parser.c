@@ -4,6 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <stdint.h>
+#include <strings.h>
+
+#include "picohttpparser.h"
+
+#define MAX_RESPONSE_HEADERS 100
+
 int parse_port(const char *text)
 {
     char *end = NULL;
@@ -120,6 +127,106 @@ int parse_destination(
     memcpy(destination->path + prepend_slash,
            authority_end, remaining);
     destination->path[remaining + prepend_slash] = '\0';
+
+    return 0;
+}
+int parse_response_length(
+    const char *buffer,
+    size_t buffer_length,
+    size_t *header_length,
+    size_t *content_length,
+    int *has_content_length
+)
+{
+    int minor_version;
+    int status;
+    const char *message;
+    size_t message_length;
+
+    struct phr_header headers[MAX_RESPONSE_HEADERS];
+    size_t num_headers = MAX_RESPONSE_HEADERS;
+
+    int result = phr_parse_response(
+        buffer,
+        buffer_length,
+        &minor_version,
+        &status,
+        &message,
+        &message_length,
+        headers,
+        &num_headers,
+        0
+    );
+
+    if (result < 0) {
+        return result;
+    }
+
+    *header_length = (size_t)result;
+    *content_length = 0;
+    *has_content_length = 0;
+
+    // Промежуточные ответы пока не поддерживаются.
+    if (status >= 100 && status < 200) {
+        return -1;
+    }
+
+    // Эти ответы не содержат тела.
+    if (status == 204 || status == 304) {
+        *has_content_length = 1;
+        return 0;
+    }
+
+    for (size_t i = 0; i < num_headers; ++i) {
+        // Transfer-Encoding не поддерживается прокси HTTP/1.0.
+        if (headers[i].name_len == 17
+            && strncasecmp(
+                headers[i].name,
+                "Transfer-Encoding",
+                17
+            ) == 0) {
+            return -1;
+        }
+
+        if (headers[i].name_len != 14
+            || strncasecmp(
+                headers[i].name,
+                "Content-Length",
+                14
+            ) != 0) {
+            continue;
+        }
+
+        size_t length = 0;
+
+        if (headers[i].value_len == 0) {
+            return -1;
+        }
+
+        for (size_t j = 0; j < headers[i].value_len; ++j) {
+            char character = headers[i].value[j];
+
+            if (character < '0' || character > '9') {
+                return -1;
+            }
+
+            size_t digit = (size_t)(character - '0');
+
+            if (length > (SIZE_MAX - digit) / 10) {
+                return -1;
+            }
+
+            length = length * 10 + digit;
+        }
+
+        if (*has_content_length
+            && *content_length != length) {
+            return -1;
+        }
+
+        *content_length = length;
+        *has_content_length = 1;
+    }
 
     return 0;
 }
