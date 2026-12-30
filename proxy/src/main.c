@@ -245,6 +245,7 @@ int main(int argc, char **argv)
         error = pthread_attr_destroy(&thread_attributes);
 
         if (error != 0) {
+            // Ошибка уничтожения атрибутов не влияет на работу созданных потоков.
             fprintf(stderr, "pthread_attr_destroy: %s\n", strerror(error));
         }
 
