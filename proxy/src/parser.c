@@ -179,20 +179,20 @@ int parse_response_length(
 
     for (size_t i = 0; i < num_headers; ++i) {
         // Transfer-Encoding не поддерживается прокси HTTP/1.0.
-        if (headers[i].name_len == 17
+        if (headers[i].name_len == sizeof("Transfer-Encoding") - 1
             && strncasecmp(
                 headers[i].name,
                 "Transfer-Encoding",
-                17
+                sizeof("Transfer-Encoding") - 1
             ) == 0) {
             return -1;
         }
 
-        if (headers[i].name_len != 14
+        if (headers[i].name_len != sizeof("Content-Length") - 1
             || strncasecmp(
                 headers[i].name,
                 "Content-Length",
-                14
+                sizeof("Content-Length") - 1
             ) != 0) {
             continue;
         }

@@ -13,6 +13,17 @@
 #define HTTP_BAD_GATEWAY 502
 #define HTTP_BAD_GATEWAY_REASON "Bad Gateway"
 
+#define RESPONSE_TIMEOUT (-2)
+#define RESPONSE_HEADERS_INCOMPLETE (-2)
+
+// Хранит информацию о заголовках и длине тела HTTP-ответа.
+struct response_info {
+    size_t buffer_length;
+    size_t header_length;
+    size_t content_length;
+    int has_content_length;
+};
+
 void send_http_error(
     int client_fd,
     int status,
@@ -50,8 +61,9 @@ void send_http_error(
     send_all(client_fd, response, (size_t)response_length);
 }
 
-void forward_get(
-    int client_fd,
+// Формирует и отправляет GET-запрос удалённому серверу.
+static int send_get_request(
+    int remote_fd,
     const struct destination *destination
 )
 {
@@ -59,7 +71,7 @@ void forward_get(
 
     if (request == NULL) {
         perror("malloc");
-        return;
+        return -1;
     }
 
     int request_length = snprintf(
@@ -77,201 +89,222 @@ void forward_get(
         || (size_t)request_length >= OUTGOING_REQUEST_SIZE) {
         fprintf(stderr, "Outgoing request is too large\n");
         free(request);
-        return;
+        return -1;
     }
 
-    int remote_fd = connect_to_server(destination);
-
-    if (remote_fd == -1) {
-        send_http_error(client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON);
-        free(request);
-        return;
-    }
-
-    if (set_socket_timeouts(remote_fd, 120) == -1) {
-        send_http_error(client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON);
-        close(remote_fd);
-        free(request);
-        return;
-    }
-
-    if (send_all(remote_fd, request, (size_t)request_length) == -1) {
-        send_http_error(client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON);
-        close(remote_fd);
-        free(request);
-        return;
-    }
+    int result = send_all(
+        remote_fd, request, (size_t)request_length
+    );
 
     free(request);
 
-    char *buffer = malloc(RESPONSE_BUFFER_SIZE);
+    return result;
+}
 
-    if (buffer == NULL) {
-        perror("malloc");
-        send_http_error(
-            client_fd,
-            HTTP_BAD_GATEWAY,
-            HTTP_BAD_GATEWAY_REASON
+// Получает данные от сервера и обрабатывает ошибки recv().
+static ssize_t receive_data(
+    int remote_fd,
+    char *buffer,
+    size_t available
+)
+{
+    ssize_t received;
+
+    do {
+        received = recv(remote_fd, buffer, available, 0);
+    } while (received == -1 && errno == EINTR);
+
+    if (received == -1) {
+        int saved_errno = errno;
+
+        if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+            fprintf(stderr, "Destination read timeout\n");
+        } else {
+            perror("recv from server");
+        }
+
+        errno = saved_errno;
+    }
+
+    return received;
+}
+
+// Получает и разбирает заголовки HTTP-ответа сервера.
+static int receive_response_headers(
+    int client_fd,
+    int remote_fd,
+    char *buffer,
+    struct response_info *response
+)
+{
+    for (;;) {
+        if (response->buffer_length == RESPONSE_BUFFER_SIZE) {
+            fprintf(stderr, "Response headers are too large\n");
+            return -1;
+        }
+
+        ssize_t received = receive_data(
+            remote_fd,
+            buffer + response->buffer_length,
+            RESPONSE_BUFFER_SIZE - response->buffer_length
         );
-        close(remote_fd);
+
+        if (received == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                send_http_error(
+                    client_fd, 504, "Gateway Timeout"
+                );
+
+                return RESPONSE_TIMEOUT;
+            }
+
+            return -1;
+        }
+
+        if (received == 0) {
+            return -1;
+        }
+
+        response->buffer_length += (size_t)received;
+
+        int result = parse_response_length(
+            buffer,
+            response->buffer_length,
+            &response->header_length,
+            &response->content_length,
+            &response->has_content_length
+        );
+
+        if (result == RESPONSE_HEADERS_INCOMPLETE) {
+            continue;
+        }
+
+        return result;
+    }
+}
+
+// Пересылает заголовки и тело ответа клиенту с учётом Content-Length.
+static void forward_response_body(
+    int client_fd,
+    int remote_fd,
+    char *buffer,
+    const struct response_info *response
+)
+{
+    size_t body_received =
+        response->buffer_length - response->header_length;
+
+    if (response->has_content_length
+        && body_received > response->content_length) {
+        body_received = response->content_length;
+    }
+
+    if (send_all(
+            client_fd,
+            buffer,
+            response->header_length + body_received
+        ) == -1) {
         return;
     }
 
-    size_t buffer_length = 0;
-    size_t header_length = 0;
-    size_t content_length = 0;
-    size_t body_received = 0;
-
-    int has_content_length = 0;
-    int response_started = 0;
-
     for (;;) {
-        if (response_started
-            && has_content_length
-            && body_received == content_length) {
-            break;
-        }
+        size_t available = RESPONSE_BUFFER_SIZE;
 
-        if (buffer_length == RESPONSE_BUFFER_SIZE) {
-            fprintf(stderr, "Response headers are too large\n");
+        if (response->has_content_length) {
+            size_t remaining =
+                response->content_length - body_received;
 
-            send_http_error(
-                client_fd,
-                HTTP_BAD_GATEWAY,
-                HTTP_BAD_GATEWAY_REASON
-            );
-
-            break;
-        }
-
-        size_t available = RESPONSE_BUFFER_SIZE - buffer_length;
-
-        if (response_started && has_content_length) {
-            size_t remaining = content_length - body_received;
+            if (remaining == 0) {
+                return;
+            }
 
             if (available > remaining) {
                 available = remaining;
             }
         }
 
-        ssize_t received = recv(
-            remote_fd,
-            buffer + buffer_length,
-            available,
-            0
+        ssize_t received = receive_data(
+            remote_fd, buffer, available
         );
 
         if (received == -1) {
-            if (errno == EINTR) {
-                continue;
-            }
-
-            int timed_out =
-                errno == EAGAIN || errno == EWOULDBLOCK;
-
-            if (timed_out) {
-                fprintf(stderr, "Destination read timeout\n");
-            } else {
-                perror("recv from server");
-            }
-
-            if (!response_started) {
-                if (timed_out) {
-                    send_http_error(
-                        client_fd,
-                        504,
-                        "Gateway Timeout"
-                    );
-                } else {
-                    send_http_error(
-                        client_fd,
-                        HTTP_BAD_GATEWAY,
-                        HTTP_BAD_GATEWAY_REASON
-                    );
-                }
-            }
-
-            break;
+            return;
         }
 
         if (received == 0) {
-            if (!response_started) {
-                send_http_error(
-                    client_fd,
-                    HTTP_BAD_GATEWAY,
-                    HTTP_BAD_GATEWAY_REASON
-                );
-            } else if (has_content_length
-                       && body_received < content_length) {
+            if (response->has_content_length
+                && body_received < response->content_length) {
                 fprintf(
                     stderr,
                     "Incomplete response body: %zu of %zu bytes\n",
                     body_received,
-                    content_length
+                    response->content_length
                 );
             }
 
-            break;
+            return;
         }
 
-        buffer_length += (size_t)received;
-
-        if (!response_started) {
-            int result = parse_response_length(
-                buffer,
-                buffer_length,
-                &header_length,
-                &content_length,
-                &has_content_length
-            );
-
-            if (result == -2) {
-                continue;
-            }
-
-            if (result == -1) {
-                send_http_error(
-                    client_fd,
-                    HTTP_BAD_GATEWAY,
-                    HTTP_BAD_GATEWAY_REASON
-                );
-
-                break;
-            }
-
-            size_t body_length = buffer_length - header_length;
-
-            if (has_content_length
-                && body_length > content_length) {
-                body_length = content_length;
-            }
-
-            response_started = 1;
-
-            if (send_all(
-                    client_fd,
-                    buffer,
-                    header_length + body_length
-                ) == -1) {
-                break;
-            }
-
-            body_received = body_length;
-        } else {
-            if (send_all(
-                    client_fd,
-                    buffer,
-                    buffer_length
-                ) == -1) {
-                break;
-            }
-
-            if (has_content_length) {
-                body_received += buffer_length;
-            }
+        if (send_all(
+                client_fd, buffer, (size_t)received
+            ) == -1) {
+            return;
         }
 
-        buffer_length = 0;
+        if (response->has_content_length) {
+            body_received += (size_t)received;
+        }
+    }
+}
+
+void forward_get(
+    int client_fd,
+    const struct destination *destination
+)
+{
+    int remote_fd = connect_to_server(destination);
+
+    if (remote_fd == -1) {
+        send_http_error(
+            client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON
+        );
+        return;
+    }
+
+    if (set_socket_timeouts(remote_fd, 120) == -1
+        || send_get_request(remote_fd, destination) == -1) {
+        send_http_error(
+            client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON
+        );
+        close(remote_fd);
+        return;
+    }
+
+    char *buffer = malloc(RESPONSE_BUFFER_SIZE);
+
+    if (buffer == NULL) {
+        perror("malloc");
+        send_http_error(
+            client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON
+        );
+        close(remote_fd);
+        return;
+    }
+
+    struct response_info response = {0};
+
+    int result = receive_response_headers(
+        client_fd, remote_fd, buffer, &response
+    );
+
+    if (result == 0) {
+        forward_response_body(
+            client_fd, remote_fd, buffer, &response
+        );
+    } else if (result == -1) {
+        send_http_error(
+            client_fd, HTTP_BAD_GATEWAY, HTTP_BAD_GATEWAY_REASON
+        );
     }
 
     free(buffer);
